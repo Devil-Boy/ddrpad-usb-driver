@@ -1,37 +1,102 @@
 package `in`.kerv.ddrpad.usbdriver
 
+import `in`.kerv.ddrpad.usbdriver.DdrPadInputProcessor.ButtonStateMask
 import `in`.kerv.ddrpad.usbdriver.DdrPadInputProcessor.ControlScheme
 import `in`.kerv.ddrpad.usbdriver.DdrPadInputProcessor.DdrPadButton
 import `in`.kerv.ddrpad.usbdriver.DdrPadInputProcessor.toControlBytes
 import `in`.kerv.ddrpad.usbdriver.VirtualDdrPadMappings.toEventCode
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.io.IOException
-import kotlin.time.Duration.Companion.milliseconds
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import net.codecrete.usb.Usb
 import net.codecrete.usb.UsbDevice
 import net.codecrete.usb.UsbDirection
 import net.codecrete.usb.UsbException
+import net.codecrete.usb.UsbTimeoutException
 import net.codecrete.usb.linux.LinuxUsbException
 
 private const val ENODEV_ERROR_CODE = 19
+
+/**
+ * Bounded timeout (in milliseconds) passed to `UsbDevice.transferIn` on the DDRPad's Full-Speed USB
+ * interrupt endpoint (`bInterval = 1`, i.e., 1 ms / 1000 Hz hardware polling).
+ *
+ * When the pad streams reports every 1 ms, `transferIn` returns immediately on each 1 ms USB frame
+ * without ever timing out. If a pad enters HID idle mode (reporting only on button changes), this
+ * timeout allows periodic coroutine cancellation checks without adding any latency when a step
+ * arrives.
+ */
+internal const val USB_INTERRUPT_READ_TIMEOUT_MS = 100
+private const val SHUTDOWN_JOIN_TIMEOUT_MS = 2_000L
 
 private data class PendingDdrPad(val device: UsbDevice, val slotNumber: Int)
 
 private val unhandledDdrPads = Channel<PendingDdrPad>(Channel.UNLIMITED)
 private val slotRegistry = DdrPadSlotRegistry<UsbDevice>()
+private val activeInboundEndpoints = ConcurrentHashMap<UsbDevice, Int>()
+private val shuttingDown = AtomicBoolean(false)
 
 private val logger = KotlinLogging.logger {}
 
 /** Main entry point for the DDRPad USB driver. */
 @OptIn(ExperimentalUnsignedTypes::class)
 fun main() = runBlocking {
+  val driverJob = launch {
+    supervisorScope {
+      for (pendingDdrPad in unhandledDdrPads) {
+        val (unhandledDdrPad, slotNumber) = pendingDdrPad
+        logger.info {
+          "Assigned slot #$slotNumber to USB device ${unhandledDdrPad.debugIdentifierString()}"
+        }
+        launch(Dispatchers.IO) {
+          try {
+            logger.debug {
+              "Dispatched coroutine for slot #$slotNumber (${unhandledDdrPad.debugIdentifierString()})"
+            }
+            continuouslyMapDdrPadInputsToVirtualGamepad(unhandledDdrPad, slotNumber)
+          } catch (cancellation: CancellationException) {
+            throw cancellation
+          } catch (exception: Exception) {
+            logger.error(exception) {
+              "Unhandled error on DDRPad slot #$slotNumber (${unhandledDdrPad.debugIdentifierString()})"
+            }
+          } finally {
+            slotRegistry.releaseSlot(unhandledDdrPad)
+            logger.info {
+              "Released slot #$slotNumber for USB device ${unhandledDdrPad.debugIdentifierString()}"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  val shutdownHook =
+      Thread(
+          {
+            initiateGracefulShutdown(
+                driverJob = driverJob,
+                activeEndpoints = activeInboundEndpoints,
+                detachHotplugListener = { runCatching { Usb.setOnDeviceConnected(null) } },
+            )
+          },
+          "ddrpad-shutdown-hook",
+      )
+  Runtime.getRuntime().addShutdownHook(shutdownHook)
+
   // Register the hotplug callback before enumerating existing devices so no plug-in event can slip
   // between the initial scan and listener registration; slotRegistry deduplicates any overlap.
   listenForAndCollectNewlyConnectedDdrPads()
@@ -39,31 +104,53 @@ fun main() = runBlocking {
 
   logger.info { "DDRPad USB driver started; waiting for DDRPad devices..." }
 
-  supervisorScope {
-    for (pendingDdrPad in unhandledDdrPads) {
-      val (unhandledDdrPad, slotNumber) = pendingDdrPad
-      logger.info {
-        "Assigned slot #$slotNumber to USB device ${unhandledDdrPad.debugIdentifierString()}"
+  try {
+    driverJob.join()
+  } finally {
+    if (!shuttingDown.get()) {
+      runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+    }
+  }
+}
+
+/**
+ * Gracefully stops hotplug intake, aborts any in-flight USB interrupt reads so blocked `transferIn`
+ * calls wake immediately, and waits for per-pad coroutines to release held virtual buttons, destroy
+ * `uinput` controllers, and release USB interfaces.
+ */
+internal fun initiateGracefulShutdown(
+    driverJob: Job,
+    activeEndpoints: Map<UsbDevice, Int>,
+    shutdownFlag: AtomicBoolean = shuttingDown,
+    channelToClose: Channel<*> = unhandledDdrPads,
+    detachHotplugListener: () -> Unit = {},
+    joinTimeoutMs: Long = SHUTDOWN_JOIN_TIMEOUT_MS,
+) {
+  if (!shutdownFlag.compareAndSet(false, true)) {
+    return
+  }
+
+  logger.info { "Shutting down DDRPad USB driver; cleaning up virtual controllers and USB claims..." }
+  detachHotplugListener()
+  channelToClose.close()
+  driverJob.cancel()
+
+  for ((device, endpointNumber) in activeEndpoints) {
+    try {
+      if (device.isOpened) {
+        device.abortTransfers(UsbDirection.IN, endpointNumber)
       }
-      launch(Dispatchers.IO) {
-        try {
-          logger.debug {
-            "Dispatched coroutine for slot #$slotNumber (${unhandledDdrPad.debugIdentifierString()})"
-          }
-          continuouslyMapDdrPadInputsToVirtualGamepad(unhandledDdrPad, slotNumber)
-        } catch (cancellation: CancellationException) {
-          throw cancellation
-        } catch (exception: Exception) {
-          logger.error(exception) {
-            "Unhandled error on DDRPad slot #$slotNumber (${unhandledDdrPad.debugIdentifierString()})"
-          }
-        } finally {
-          slotRegistry.releaseSlot(unhandledDdrPad)
-          logger.info {
-            "Released slot #$slotNumber for USB device ${unhandledDdrPad.debugIdentifierString()}"
-          }
-        }
+    } catch (exception: UsbException) {
+      logger.debug(exception) {
+        "Ignoring error aborting transfers during shutdown on ${device.debugIdentifierString()}"
       }
+    }
+  }
+
+  runBlocking {
+    val completedInTime = withTimeoutOrNull(joinTimeoutMs) { driverJob.cancelAndJoin() } != null
+    if (!completedInTime) {
+      logger.warn { "Timed out after ${joinTimeoutMs}ms waiting for DDRPad workers to finish cleanup" }
     }
   }
 }
@@ -77,13 +164,17 @@ private fun collectAnyAlreadyConnectedDdrPads() {
 /** Sets up a listener to collect newly connected DDRPads. */
 private fun listenForAndCollectNewlyConnectedDdrPads() {
   Usb.setOnDeviceConnected { device ->
-    if (DdrPadUsbIds.matches(device)) {
+    if (!shuttingDown.get() && DdrPadUsbIds.matches(device)) {
       enqueueDdrPadIfUnhandled(device)
     }
   }
 }
 
 private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
+  if (shuttingDown.get()) {
+    return
+  }
+
   val slotNumber =
       slotRegistry.tryAcquireSlot(ddrPad)
           ?: run {
@@ -96,8 +187,10 @@ private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
   val result = unhandledDdrPads.trySend(PendingDdrPad(ddrPad, slotNumber))
   if (result.isFailure) {
     slotRegistry.releaseSlot(ddrPad)
-    logger.error {
-      "Failed to enqueue DDRPad ${ddrPad.debugIdentifierString()} for slot #$slotNumber"
+    if (!shuttingDown.get()) {
+      logger.error {
+        "Failed to enqueue DDRPad ${ddrPad.debugIdentifierString()} for slot #$slotNumber"
+      }
     }
   }
 }
@@ -106,8 +199,8 @@ private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
  * Continuously maps inputs from a physical DDRPad to a virtual gamepad.
  *
  * This function handles the entire lifecycle of a single DDRPad device, from claiming its interface
- * to continuously reading its input and translating it into virtual gamepad events. It also manages
- * error handling and resource cleanup for the device.
+ * to continuously reading its input at the USB interrupt endpoint's native 1000 Hz rate and
+ * translating changes into atomic `SYN_REPORT` virtual gamepad frames.
  *
  * @param ddrPadHandle The [UsbDevice] representing the physical DDRPad.
  * @param slotNumber The 1-based controller slot assigned to this DDRPad.
@@ -166,101 +259,93 @@ private suspend fun continuouslyMapDdrPadInputsToVirtualGamepad(
       val usbInboundEndpointNumber = usbInboundEndpoints.single().number
 
       interfaceContext(ddrPadHandle, usbInterface.number) {
-        virtualControllerContext(slotNumber, ddrPadHandle.sourceDeviceKey()) { virtualDdrPad ->
-          var previousControlBytes =
+        activeInboundEndpoints[ddrPadHandle] = usbInboundEndpointNumber
+        try {
+          virtualControllerContext(slotNumber, ddrPadHandle.sourceDeviceKey()) { virtualDdrPad ->
+            var previousControlBytes =
+                readNextControlBytesOrNull(
+                    ddrPadHandle = ddrPadHandle,
+                    endpointNumber = usbInboundEndpointNumber,
+                    isInitialRead = true,
+                ) ?: return@virtualControllerContext
+
+            var activeScheme: ControlScheme =
+                previousControlBytes.resolveControlScheme()
+                    ?: run {
+                      logger.error {
+                        "Unrecognized DDRPad control report (${previousControlBytes.bytes.size} bytes: ${previousControlBytes.toHexString()}) on ${ddrPadHandle.debugIdentifierString()}"
+                      }
+                      return@virtualControllerContext
+                    }
+
+            logger.info {
+              "Detected ${activeScheme.displayName} (${previousControlBytes.bytes.size} bytes) for ${virtualDdrPad.identity.name} on ${ddrPadHandle.debugIdentifierString()}"
+            }
+
+            var previouslyPressedMask = previousControlBytes.getPressedButtonsMask(activeScheme)
+            // Emit any buttons that were already held down when the first packet arrived.
+            if (previouslyPressedMask.isNotEmpty) {
               try {
-                ddrPadHandle.transferIn(usbInboundEndpointNumber).toControlBytes()
-              } catch (exception: UsbException) {
+                applyButtonMaskTransitions(
+                    currentlyPressedMask = previouslyPressedMask,
+                    previouslyPressedMask = ButtonStateMask.NONE,
+                    virtualDdrPad = virtualDdrPad,
+                )
+              } catch (exception: IOException) {
                 logger.error(exception) {
-                  "Failed first attempt to read the control bytes on ${ddrPadHandle.debugIdentifierString()}! Maybe this isn't a DDRPad?"
+                  "Failed to emit initial button state to ${virtualDdrPad.identity.name}"
                 }
                 return@virtualControllerContext
               }
+            }
 
-          var activeScheme: ControlScheme =
-              previousControlBytes.resolveControlScheme()
-                  ?: run {
-                    logger.error {
-                      "Unrecognized DDRPad control report (${previousControlBytes.bytes.size} bytes: ${previousControlBytes.toHexString()}) on ${ddrPadHandle.debugIdentifierString()}"
+            val coroutineCtx = currentCoroutineContext()
+            while (coroutineCtx.isActive) {
+              val currentControlBytes =
+                  readNextControlBytesOrNull(
+                      ddrPadHandle = ddrPadHandle,
+                      endpointNumber = usbInboundEndpointNumber,
+                      isInitialRead = false,
+                  ) ?: break
+
+              // Used to discover the dance pad raw input values
+              // logger.debug { currentControlBytes }
+
+              if (currentControlBytes.changedFrom(previousControlBytes)) {
+                val packetScheme = currentControlBytes.resolveControlScheme()
+                if (packetScheme == null) {
+                  logger.warn {
+                    "Ignoring unrecognized control report (${currentControlBytes.bytes.size} bytes: ${currentControlBytes.toHexString()}) on ${ddrPadHandle.debugIdentifierString()}"
+                  }
+                } else {
+                  if (packetScheme != activeScheme) {
+                    logger.info {
+                      "Control scheme changed from ${activeScheme.displayName} to ${packetScheme.displayName} (${currentControlBytes.bytes.size} bytes) on ${ddrPadHandle.debugIdentifierString()}"
                     }
-                    return@virtualControllerContext
+                    activeScheme = packetScheme
                   }
 
-          logger.info {
-            "Detected ${activeScheme.displayName} (${previousControlBytes.bytes.size} bytes) for ${virtualDdrPad.identity.name} on ${ddrPadHandle.debugIdentifierString()}"
-          }
-
-          var previouslyPressedButtons = previousControlBytes.getPressedButtons(activeScheme)
-          // Emit any buttons that were already held down when the first packet arrived.
-          if (previouslyPressedButtons.isNotEmpty()) {
-            try {
-              applyButtonTransitions(
-                  currentlyPressedButtons = previouslyPressedButtons,
-                  previouslyPressedButtons = emptySet(),
-                  virtualDdrPad = virtualDdrPad,
-              )
-            } catch (exception: IOException) {
-              logger.error(exception) {
-                "Failed to emit initial button state to ${virtualDdrPad.identity.name}"
-              }
-              return@virtualControllerContext
-            }
-          }
-
-          while (true) {
-            val currentControlBytes =
-                try {
-                  ddrPadHandle.transferIn(usbInboundEndpointNumber).toControlBytes()
-                } catch (exception: UsbException) {
-                  logger.info {
-                    "USB read ended for ${virtualDdrPad.identity.name} (${ddrPadHandle.debugIdentifierString()}): ${exception.message}"
+                  try {
+                    previouslyPressedMask =
+                        handleInputChangeMask(
+                            currentControlBytes = currentControlBytes,
+                            previouslyPressedMask = previouslyPressedMask,
+                            virtualDdrPad = virtualDdrPad,
+                            controlScheme = activeScheme,
+                        )
+                    previousControlBytes = currentControlBytes
+                  } catch (exception: IOException) {
+                    logger.error(exception) {
+                      "Failed writing virtual gamepad event to ${virtualDdrPad.identity.name}; stopping pad loop"
+                    }
+                    break
                   }
-                  logger.debug(exception) {
-                    "If the DDRPad was unplugged, this is intended. Otherwise, something went wrong."
-                  }
-                  break
-                }
-
-            // Used to discover the dance pad raw input values
-            // logger.debug { currentControlBytes }
-
-            if (currentControlBytes.changedFrom(previousControlBytes)) {
-              val packetScheme = currentControlBytes.resolveControlScheme()
-              if (packetScheme == null) {
-                logger.warn {
-                  "Ignoring unrecognized control report (${currentControlBytes.bytes.size} bytes: ${currentControlBytes.toHexString()}) on ${ddrPadHandle.debugIdentifierString()}"
-                }
-              } else {
-                if (packetScheme != activeScheme) {
-                  logger.info {
-                    "Control scheme changed from ${activeScheme.displayName} to ${packetScheme.displayName} (${currentControlBytes.bytes.size} bytes) on ${ddrPadHandle.debugIdentifierString()}"
-                  }
-                  activeScheme = packetScheme
-                }
-
-                try {
-                  previouslyPressedButtons =
-                      handleInputChange(
-                          currentControlBytes = currentControlBytes,
-                          previouslyPressedButtons = previouslyPressedButtons,
-                          virtualDdrPad = virtualDdrPad,
-                          controlScheme = activeScheme,
-                      )
-                  previousControlBytes = currentControlBytes
-                } catch (exception: IOException) {
-                  logger.error(exception) {
-                    "Failed writing virtual gamepad event to ${virtualDdrPad.identity.name}; stopping pad loop"
-                  }
-                  break
                 }
               }
             }
-
-            // This is just an arbitrarily low value right now. We can probably go lower before
-            // failing reads, but this works fine based on my limited testing. (A better DDR player
-            // can correct me.)
-            delay(2.milliseconds)
           }
+        } finally {
+          activeInboundEndpoints.remove(ddrPadHandle)
         }
       }
     }
@@ -268,49 +353,120 @@ private suspend fun continuouslyMapDdrPadInputsToVirtualGamepad(
 }
 
 /**
- * Handles changes in the DDRPad input, pressing or releasing virtual keys accordingly.
+ * Reads the next non-empty USB interrupt packet from [endpointNumber], pacing naturally on the USB
+ * host controller's 1 ms interrupt frame (`bInterval = 1`) without artificial sleep delays.
  *
- * @param currentControlBytes The current state of the DDRPad control bytes.
- * @param previouslyPressedButtons The buttons pressed as of the last processed packet.
- * @param virtualDdrPad The virtual input device representing the DDRPad.
- * @param controlScheme The [ControlScheme] describing [currentControlBytes].
- * @return The updated set of currently pressed [DdrPadButton]s.
+ * Uses a bounded [timeoutMs] so pads in HID idle mode (reporting only on button changes) periodically
+ * yield to check coroutine cancellation during shutdown.
+ *
+ * @return The next [DdrPadInputProcessor.ControlBytes] report, or `null` if the device disconnected,
+ *   encountered a USB error, or the coroutine was cancelled.
  */
+internal suspend fun readNextControlBytesOrNull(
+    ddrPadHandle: UsbDevice,
+    endpointNumber: Int,
+    timeoutMs: Int = USB_INTERRUPT_READ_TIMEOUT_MS,
+    isInitialRead: Boolean = false,
+): DdrPadInputProcessor.ControlBytes? {
+  val coroutineCtx = currentCoroutineContext()
+  while (coroutineCtx.isActive) {
+    val rawBytes =
+        try {
+          ddrPadHandle.transferIn(endpointNumber, timeoutMs)
+        } catch (_: UsbTimeoutException) {
+          coroutineCtx.ensureActive()
+          continue
+        } catch (exception: UsbException) {
+          if (!coroutineCtx.isActive || shuttingDown.get()) {
+            logger.debug(exception) {
+              "USB read aborted during shutdown on ${ddrPadHandle.debugIdentifierString()}"
+            }
+          } else if (isInitialRead) {
+            logger.error(exception) {
+              "Failed first attempt to read control bytes on ${ddrPadHandle.debugIdentifierString()}! Maybe this isn't a DDRPad?"
+            }
+          } else {
+            logger.info {
+              "USB read ended on ${ddrPadHandle.debugIdentifierString()}: ${exception.message}"
+            }
+            logger.debug(exception) {
+              "If the DDRPad was unplugged, this is intended. Otherwise, something went wrong."
+            }
+          }
+          return null
+        }
+
+    if (rawBytes.isEmpty()) {
+      // Zero-length USB packets carry no HID payload; await the next interrupt frame.
+      continue
+    }
+
+    return rawBytes.toControlBytes()
+  }
+  return null
+}
+
+/**
+ * Zero-allocation hot-path handler that decodes [currentControlBytes] into an unboxed
+ * [ButtonStateMask] and emits all button presses/releases in one atomic `SYN_REPORT` frame.
+ */
+internal fun handleInputChangeMask(
+    currentControlBytes: DdrPadInputProcessor.ControlBytes,
+    previouslyPressedMask: ButtonStateMask,
+    virtualDdrPad: VirtualDdrPad,
+    controlScheme: ControlScheme,
+): ButtonStateMask {
+  val currentlyPressedMask = currentControlBytes.getPressedButtonsMask(controlScheme)
+  applyButtonMaskTransitions(currentlyPressedMask, previouslyPressedMask, virtualDdrPad)
+  return currentlyPressedMask
+}
+
+/**
+ * Emits all newly pressed and newly released buttons in [currentlyPressedMask] vs
+ * [previouslyPressedMask], flushing them together with a single [VirtualDdrPad.sync] (`SYN_REPORT`)
+ * so simultaneous jumps register on the exact same `evdev` timestamp.
+ */
+internal fun applyButtonMaskTransitions(
+    currentlyPressedMask: ButtonStateMask,
+    previouslyPressedMask: ButtonStateMask,
+    virtualDdrPad: VirtualDdrPad,
+) {
+  val newlyPressed = currentlyPressedMask.newlyPressedFrom(previouslyPressedMask)
+  val newlyReleased = currentlyPressedMask.newlyReleasedFrom(previouslyPressedMask)
+
+  if (newlyPressed.isEmpty && newlyReleased.isEmpty) {
+    return
+  }
+
+  logger.debug {
+    "[${virtualDdrPad.identity.name}] Newly pressed: $newlyPressed, Newly released: $newlyReleased"
+  }
+
+  newlyPressed.forEachButton { button ->
+    virtualDdrPad.emitKeyChange(button.toEventCode(), pressed = true)
+  }
+
+  newlyReleased.forEachButton { button ->
+    virtualDdrPad.emitKeyChange(button.toEventCode(), pressed = false)
+  }
+
+  virtualDdrPad.sync()
+}
+
+/** Set-based convenience wrapper around [handleInputChangeMask] for callers/tests using [Set]. */
 internal fun handleInputChange(
     currentControlBytes: DdrPadInputProcessor.ControlBytes,
     previouslyPressedButtons: Set<DdrPadButton>,
     virtualDdrPad: VirtualDdrPad,
     controlScheme: ControlScheme,
-): Set<DdrPadButton> {
-  val currentlyPressedButtons = currentControlBytes.getPressedButtons(controlScheme)
-  applyButtonTransitions(currentlyPressedButtons, previouslyPressedButtons, virtualDdrPad)
-  return currentlyPressedButtons
-}
-
-internal fun applyButtonTransitions(
-    currentlyPressedButtons: Set<DdrPadButton>,
-    previouslyPressedButtons: Set<DdrPadButton>,
-    virtualDdrPad: VirtualDdrPad,
-) {
-  val newlyPressedButtons = currentlyPressedButtons subtract previouslyPressedButtons
-  val newlyReleasedButtons = previouslyPressedButtons subtract currentlyPressedButtons
-
-  if (newlyPressedButtons.isEmpty() && newlyReleasedButtons.isEmpty()) {
-    return
-  }
-
-  logger.debug {
-    "[${virtualDdrPad.identity.name}] Newly pressed: $newlyPressedButtons, Newly released: $newlyReleasedButtons"
-  }
-
-  for (newlyPressedButton in newlyPressedButtons) {
-    virtualDdrPad.pressKey(newlyPressedButton.toEventCode())
-  }
-
-  for (newlyReleasedButton in newlyReleasedButtons) {
-    virtualDdrPad.releaseKey(newlyReleasedButton.toEventCode())
-  }
-}
+): Set<DdrPadButton> =
+    handleInputChangeMask(
+            currentControlBytes = currentControlBytes,
+            previouslyPressedMask = ButtonStateMask.fromSet(previouslyPressedButtons),
+            virtualDdrPad = virtualDdrPad,
+            controlScheme = controlScheme,
+        )
+        .toButtonSet()
 
 /**
  * Executes a block of code within the context of a virtual DDRPad controller.

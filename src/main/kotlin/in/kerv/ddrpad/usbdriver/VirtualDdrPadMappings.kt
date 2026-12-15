@@ -31,8 +31,9 @@ object VirtualDdrPadMappings {
           DdrPadButton.DOWN_RIGHT to EventCode.BTN_TR2,
       )
 
-  /**
-   * Converts a [DdrPadButton] to its corresponding [EventCode].
-   */
-  fun DdrPadButton.toEventCode(): EventCode = realToVirtual.getValue(this)
+  private val byOrdinal: Array<EventCode> =
+      Array(DdrPadButton.ALL.size) { ordinal -> realToVirtual.getValue(DdrPadButton.ALL[ordinal]) }
+
+  /** Converts a [DdrPadButton] to its corresponding [EventCode] in O(1) without boxing. */
+  fun DdrPadButton.toEventCode(): EventCode = byOrdinal[ordinal]
 }

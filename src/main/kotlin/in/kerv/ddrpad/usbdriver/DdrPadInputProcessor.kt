@@ -1,25 +1,117 @@
 package `in`.kerv.ddrpad.usbdriver
 
+import java.util.EnumSet
+
 @OptIn(ExperimentalUnsignedTypes::class)
 object DdrPadInputProcessor {
 
-  /** Converts a raw byte array received from the DDRPad USB device into a [ControlBytes] object. */
-  fun ByteArray.toControlBytes() = ControlBytes(this.toUByteArray())
+  /**
+   * Wraps a raw byte array received from the DDRPad USB device into a [ControlBytes] value class
+   * with zero copying or heap allocation.
+   */
+  fun ByteArray.toControlBytes(): ControlBytes = ControlBytes(this)
+
+  /** Zero-copy conversion from a [UByteArray] into [ControlBytes]. */
+  fun UByteArray.toControlBytes(): ControlBytes = ControlBytes(this.asByteArray())
+
+  /**
+   * Unboxed 10-bit bitmask of currently pressed [DdrPadButton]s (`1 shl button.ordinal`), allowing
+   * the 1000 Hz USB polling loop to decode and diff button transitions with zero heap allocations.
+   */
+  @JvmInline
+  value class ButtonStateMask(val mask: Int) {
+    val isEmpty: Boolean
+      get() = mask == 0
+
+    val isNotEmpty: Boolean
+      get() = mask != 0
+
+    operator fun contains(button: DdrPadButton): Boolean = (mask and button.stateBit) != 0
+
+    /** Returns a mask of buttons pressed in `this` that were not pressed in [previous]. */
+    fun newlyPressedFrom(previous: ButtonStateMask): ButtonStateMask =
+        ButtonStateMask(mask and previous.mask.inv())
+
+    /** Returns a mask of buttons pressed in [previous] that are no longer pressed in `this`. */
+    fun newlyReleasedFrom(previous: ButtonStateMask): ButtonStateMask =
+        ButtonStateMask(previous.mask and mask.inv())
+
+    /** Iterates over each active [DdrPadButton] in ordinal order without allocating an iterator. */
+    inline fun forEachButton(action: (DdrPadButton) -> Unit) {
+      var remaining = mask
+      while (remaining != 0) {
+        val ordinal = Integer.numberOfTrailingZeros(remaining)
+        action(DdrPadButton.ALL[ordinal])
+        remaining = remaining and (remaining - 1)
+      }
+    }
+
+    /** Materializes this bitmask into a [Set] of [DdrPadButton]s for logging or testing. */
+    fun toButtonSet(): Set<DdrPadButton> {
+      if (mask == 0) {
+        return emptySet()
+      }
+      val buttons = EnumSet.noneOf(DdrPadButton::class.java)
+      forEachButton { buttons.add(it) }
+      return buttons
+    }
+
+    override fun toString(): String = toButtonSet().toString()
+
+    companion object {
+      val NONE = ButtonStateMask(0)
+
+      fun of(vararg buttons: DdrPadButton): ButtonStateMask {
+        var bits = 0
+        for (button in buttons) {
+          bits = bits or button.stateBit
+        }
+        return ButtonStateMask(bits)
+      }
+
+      fun fromSet(buttons: Set<DdrPadButton>): ButtonStateMask {
+        var bits = 0
+        for (button in buttons) {
+          bits = bits or button.stateBit
+        }
+        return ButtonStateMask(bits)
+      }
+    }
+  }
 
   /**
    * A value class representing the raw input report bytes received from the DDRPad. These bytes
    * encode the state of the buttons according to the active [ControlScheme].
    *
-   * Using a value class helps us avoid initializing a new wrapper object on the heap while also
-   * allowing us to code object-orientedly.
+   * Wrapping [ByteArray] directly in a `@JvmInline value class` avoids both wrapper objects and
+   * defensive array copies on each USB interrupt poll.
    */
   @JvmInline
-  value class ControlBytes(val bytes: UByteArray) {
+  value class ControlBytes(val bytes: ByteArray) {
+
+    /** Resolves the [ControlScheme] matching this input report, or `null` if unrecognized. */
+    fun resolveControlScheme(): ControlScheme? = DdrPadInputProcessor.resolveControlScheme(bytes)
 
     /**
-     * Resolves the [ControlScheme] matching this input report, or `null` if unrecognized.
+     * Decodes currently pressed buttons into an unboxed [ButtonStateMask] with zero heap
+     * allocations.
      */
-    fun resolveControlScheme(): ControlScheme? = DdrPadInputProcessor.resolveControlScheme(bytes)
+    fun getPressedButtonsMask(scheme: ControlScheme? = resolveControlScheme()): ButtonStateMask {
+      requireNotNull(scheme) {
+        "Unrecognized DDRPad control report (${bytes.size} bytes: ${toHexString()})"
+      }
+
+      var bits = 0
+      val allButtons = DdrPadButton.ALL
+      for (ordinal in allButtons.indices) {
+        val signature = scheme.signatureForOrdinal(ordinal)
+        if (signature.byteIndex < bytes.size &&
+            (bytes[signature.byteIndex].toUByte() and signature.bitMask) != 0.toUByte()) {
+          bits = bits or (1 shl ordinal)
+        }
+      }
+      return ButtonStateMask(bits)
+    }
 
     /**
      * Returns a set of [DdrPadButton]s that are currently pressed, based on the control bytes.
@@ -27,32 +119,17 @@ object DdrPadInputProcessor {
      * @param scheme Optional pre-resolved [ControlScheme] to avoid re-detecting on every packet.
      * @return A [Set] of [DdrPadButton]s that are pressed.
      */
-    fun getPressedButtons(scheme: ControlScheme? = resolveControlScheme()): Set<DdrPadButton> {
-      requireNotNull(scheme) {
-        "Unrecognized DDRPad control report (${bytes.size} bytes: ${toHexString()})"
-      }
-
-      return scheme.signatures
-          .filterValues { signature ->
-            signature.byteIndex < bytes.size &&
-                (bytes[signature.byteIndex] and signature.bitMask) != 0.toUByte()
-          }
-          .keys
-    }
+    fun getPressedButtons(scheme: ControlScheme? = resolveControlScheme()): Set<DdrPadButton> =
+        getPressedButtonsMask(scheme).toButtonSet()
 
     /**
-     * Checks if the button states represented by this [ControlBytes] object are different from
-     * another [ControlBytes] object.
-     *
-     * This is how we efficiently detect changes.
-     *
-     * @param other The other [ControlBytes] object to compare against.
-     * @return `true` if the button states are different, `false` otherwise.
+     * Checks if the raw report bytes represented by this [ControlBytes] object differ from [other].
      */
-    fun changedFrom(other: ControlBytes) = !bytes.contentEquals(other.bytes)
+    fun changedFrom(other: ControlBytes): Boolean = !bytes.contentEquals(other.bytes)
 
     /** Formats the raw bytes as space-separated two-digit hex values for diagnostics. */
-    fun toHexString(): String = bytes.joinToString(" ") { it.toInt().toString(16).padStart(2, '0') }
+    fun toHexString(): String =
+        bytes.joinToString(" ") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
     /**
      * Returns a string representation of the currently pressed buttons for debugging/development
@@ -64,8 +141,8 @@ object DdrPadInputProcessor {
       return "Raw: ${bytes.size}[${bytes.toBinaryStrings()}], Parsed: $parsed"
     }
 
-    private fun UByteArray.toBinaryStrings() =
-        this.joinToString { it.toString(2).padStart(8, '0') }
+    private fun ByteArray.toBinaryStrings(): String =
+        this.joinToString { (it.toInt() and 0xff).toString(2).padStart(8, '0') }
   }
 
   /** Represents the individual buttons on a DDRPad. */
@@ -79,7 +156,14 @@ object DdrPadInputProcessor {
     DOWN_LEFT,
     DOWN_RIGHT,
     START,
-    SELECT,
+    SELECT;
+
+    /** Bit flag (`1 shl ordinal`) representing this button in [ButtonStateMask]. */
+    val stateBit: Int = 1 shl ordinal
+
+    companion object {
+      val ALL: Array<DdrPadButton> = entries.toTypedArray()
+    }
   }
 
   data class ControlSignature(val byteIndex: Int, val bitMask: UByte)
@@ -116,7 +200,7 @@ object DdrPadInputProcessor {
   private const val PS3_SIXAXIS_REPORT_SIZE = 49
   private const val PS3_FULL_PACKET_REPORT_SIZE = 64
   private const val PS3_MIN_BUTTON_REPORT_SIZE = 4
-  private val PS3_INPUT_REPORT_ID: UByte = 0x01u
+  private const val PS3_INPUT_REPORT_ID: Byte = 0x01
 
   /** Recognized input report formats emitted by DDRPad controller boards. */
   enum class ControlScheme(
@@ -124,7 +208,12 @@ object DdrPadInputProcessor {
       val signatures: Map<DdrPadButton, ControlSignature>,
   ) {
     SCHEME_A("Scheme A (8-byte generic HID)", controlSchemeA),
-    SCHEME_B("Scheme B (PS3 Sixaxis HID)", controlSchemeB),
+    SCHEME_B("Scheme B (PS3 Sixaxis HID)", controlSchemeB);
+
+    private val signaturesByOrdinal: Array<ControlSignature> =
+        Array(DdrPadButton.ALL.size) { ordinal -> signatures.getValue(DdrPadButton.ALL[ordinal]) }
+
+    internal fun signatureForOrdinal(ordinal: Int): ControlSignature = signaturesByOrdinal[ordinal]
   }
 
   /**
@@ -135,7 +224,7 @@ object DdrPadInputProcessor {
    * standard 49 bytes or 64-byte full USB packet, or shorter vendor variants prefixed with PS3
    * Report ID `0x01`).
    */
-  fun resolveControlScheme(bytes: UByteArray): ControlScheme? =
+  fun resolveControlScheme(bytes: ByteArray): ControlScheme? =
       when {
         bytes.size == GENERIC_HID_REPORT_SIZE -> ControlScheme.SCHEME_A
         bytes.size == PS3_SIXAXIS_REPORT_SIZE || bytes.size == PS3_FULL_PACKET_REPORT_SIZE ->
@@ -144,4 +233,8 @@ object DdrPadInputProcessor {
             ControlScheme.SCHEME_B
         else -> null
       }
+
+  /** Overload accepting [UByteArray] without copying. */
+  fun resolveControlScheme(bytes: UByteArray): ControlScheme? =
+      resolveControlScheme(bytes.asByteArray())
 }

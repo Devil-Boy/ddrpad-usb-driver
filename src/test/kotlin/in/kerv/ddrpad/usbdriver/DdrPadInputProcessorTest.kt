@@ -95,4 +95,33 @@ class DdrPadInputProcessorTest {
     assertNull(unknownTwelveByteReport.resolveControlScheme())
     assertFailsWith<IllegalArgumentException> { unknownTwelveByteReport.getPressedButtons() }
   }
+
+  @Test
+  fun `toControlBytes wraps ByteArray without copying and ButtonStateMask diffs transitions accurately`() {
+    val raw = ByteArray(8)
+    val wrapped = raw.toControlBytes()
+    assertTrue(raw === wrapped.bytes, "ControlBytes must wrap the underlying ByteArray without copying")
+
+    val mask1 =
+        DdrPadInputProcessor.ButtonStateMask.of(
+            DdrPadButton.LEFT,
+            DdrPadButton.RIGHT,
+        )
+    val mask2 =
+        DdrPadInputProcessor.ButtonStateMask.of(
+            DdrPadButton.RIGHT,
+            DdrPadButton.UP,
+            DdrPadButton.DOWN,
+        )
+
+    assertTrue(DdrPadButton.LEFT in mask1)
+    assertEquals(
+        setOf(DdrPadButton.UP, DdrPadButton.DOWN),
+        mask2.newlyPressedFrom(mask1).toButtonSet(),
+    )
+    assertEquals(
+        setOf(DdrPadButton.LEFT),
+        mask2.newlyReleasedFrom(mask1).toButtonSet(),
+    )
+  }
 }

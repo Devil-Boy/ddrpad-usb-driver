@@ -170,18 +170,18 @@ class MultiPadAndLifecycleTest {
         object : VirtualDdrPad {
           override val identity = VirtualControllerIdentity.forSlot(1, "test")
 
-          override fun pressKey(code: EventCode) {
-            events += "press:$code"
+          override fun emitKeyChange(code: EventCode, pressed: Boolean) {
+            events += "${if (pressed) "press" else "release"}:$code"
           }
 
-          override fun releaseKey(code: EventCode) {
-            events += "release:$code"
+          override fun sync() {
+            events += "sync"
           }
 
           override fun close() {}
         }
 
-    // Packet 1 (Scheme A): UP + LEFT pressed
+    // Packet 1 (Scheme A): simultaneous UP + LEFT jump -> both keys emitted in ONE sync frame
     val packet1 =
         ByteArray(8).apply {
           this[2] = (0b00000001 or 0b00000100).toByte()
@@ -190,12 +190,16 @@ class MultiPadAndLifecycleTest {
         handleInputChange(packet1.toControlBytes(), emptySet(), fakePad, ControlScheme.SCHEME_A)
     assertEquals(setOf(DdrPadButton.UP, DdrPadButton.LEFT), pressed)
     assertEquals(
-        setOf("press:${DdrPadButton.UP.toEventCode()}", "press:${DdrPadButton.LEFT.toEventCode()}"),
-        events.toSet(),
+        listOf(
+            "press:${DdrPadButton.UP.toEventCode()}",
+            "press:${DdrPadButton.LEFT.toEventCode()}",
+            "sync",
+        ),
+        events,
     )
     events.clear()
 
-    // Packet 2 (Scheme B 49-byte switch!): UP still held, LEFT released, RIGHT pressed
+    // Packet 2 (Scheme B 49-byte switch!): UP still held, LEFT released, RIGHT pressed -> 1 sync
     val packet2 =
         ByteArray(49).apply {
           this[0] = 0x01
@@ -207,6 +211,7 @@ class MultiPadAndLifecycleTest {
         listOf(
             "press:${DdrPadButton.RIGHT.toEventCode()}",
             "release:${DdrPadButton.LEFT.toEventCode()}",
+            "sync",
         ),
         events,
     )

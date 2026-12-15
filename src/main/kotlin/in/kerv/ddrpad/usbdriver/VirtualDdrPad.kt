@@ -70,9 +70,27 @@ data class VirtualControllerIdentity(
 interface VirtualDdrPad : Closeable {
   val identity: VirtualControllerIdentity
 
-  @Throws(IOException::class) fun pressKey(code: EventCode)
+  /**
+   * Queues a single key press (`pressed = true`) or release (`pressed = false`) event without
+   * emitting `SYN_REPORT`, allowing multiple simultaneous button transitions (such as jumps) to be
+   * flushed together in one atomic frame via [sync].
+   */
+  @Throws(IOException::class) fun emitKeyChange(code: EventCode, pressed: Boolean)
 
-  @Throws(IOException::class) fun releaseKey(code: EventCode)
+  /** Emits a `SYN_REPORT` event to flush queued key changes as a single atomic `evdev` frame. */
+  @Throws(IOException::class) fun sync()
+
+  @Throws(IOException::class)
+  fun pressKey(code: EventCode) {
+    emitKeyChange(code, pressed = true)
+    sync()
+  }
+
+  @Throws(IOException::class)
+  fun releaseKey(code: EventCode) {
+    emitKeyChange(code, pressed = false)
+    sync()
+  }
 }
 
 /** Low-level native operations required to manage a Linux `/dev/uinput` file descriptor. */
@@ -94,8 +112,25 @@ internal interface UInputBackend {
   fun lastError(): Int
 }
 
-/** Default JNA-backed [UInputBackend] delegating to `linuxio4j`'s [CLib]. */
+/**
+ * Default JNA-backed [UInputBackend] delegating to `linuxio4j`'s [CLib].
+ *
+ * Reuses a per-thread [Input.input_event] native buffer so emitting `EV_KEY` and `SYN_REPORT` at
+ * 1000 Hz does not allocate JNA `Structure`/`Memory` objects on every step.
+ */
 internal object JnaUInputBackend : UInputBackend {
+  private class ReusableInputEvent {
+    val zeroTime = NativeLong(0)
+    val event =
+        Input.input_event().apply {
+          time.tv_sec = zeroTime
+          time.tv_usec = zeroTime
+        }
+    val byteSize = NativeLong(event.size().toLong())
+  }
+
+  private val threadLocalEvent = ThreadLocal.withInitial { ReusableInputEvent() }
+
   override fun open(path: String, flags: Int): Int = CLib.INSTANCE.open(path, flags)
 
   override fun close(fd: Int): Int = CLib.INSTANCE.close(fd)
@@ -110,15 +145,14 @@ internal object JnaUInputBackend : UInputBackend {
       CLib.INSTANCE.ioctl(fd, cmd, struct)
 
   override fun writeEvent(fd: Int, type: Short, code: Short, value: Int): Boolean {
-    val event =
-        Input.input_event().apply {
-          this.type = type
-          this.code = code
-          this.value = value
-          this.time.tv_sec = NativeLong(0)
-          this.time.tv_usec = NativeLong(0)
-        }
-    return CLib.INSTANCE.write(fd, event, NativeLong(event.size().toLong())).toLong() != -1L
+    val holder = threadLocalEvent.get()
+    val event = holder.event
+    event.type = type
+    event.code = code
+    event.value = value
+    event.time.tv_sec = holder.zeroTime
+    event.time.tv_usec = holder.zeroTime
+    return CLib.INSTANCE.write(fd, event, holder.byteSize).toLong() != -1L
   }
 
   override fun lastError(): Int = Native.getLastError()
@@ -145,103 +179,130 @@ internal constructor(
       capabilities: Collection<EventCode> = VirtualDdrPadMappings.realToVirtual.values,
   ) : this(identity, capabilities, DEFAULT_UINPUT_PATH, JnaUInputBackend)
 
+  private val lock = Any()
   private var fd: Int = -1
   private var created: Boolean = false
   private val heldKeys = LinkedHashSet<EventCode>()
 
   /** Opens `/dev/uinput`, registers capabilities, `phys`, and IDs, and creates the device. */
   @Throws(IOException::class)
-  fun open() {
-    check(fd == -1) { "${identity.name} is already open" }
+  fun open() =
+      synchronized(lock) {
+        check(fd == -1) { "${identity.name} is already open" }
 
-    val openedFd = backend.open(uinputPath, CLib.O_WRONLY or CLib.O_NONBLOCK)
-    if (openedFd < 0) {
-      throw IOException("Cannot open $uinputPath for ${identity.name} (errno=${backend.lastError()})")
-    }
-    fd = openedFd
+        val openedFd = backend.open(uinputPath, CLib.O_WRONLY or CLib.O_NONBLOCK)
+        if (openedFd < 0) {
+          throw IOException(
+              "Cannot open $uinputPath for ${identity.name} (errno=${backend.lastError()})"
+          )
+        }
+        fd = openedFd
 
-    try {
-      checkIoctl(
-          backend.ioctl(fd, UInput.UI_SET_EVBIT, EventCode.Type.EV_KEY.code().toInt()),
-          "UI_SET_EVBIT(EV_KEY)",
-      )
-      for (capability in capabilities) {
-        checkIoctl(
-            backend.ioctl(fd, UInput.UI_SET_KEYBIT, capability.code().toInt()),
-            "UI_SET_KEYBIT($capability)",
-        )
-      }
-
-      val physBytes = (identity.phys + "\u0000").toByteArray(Charsets.UTF_8)
-      checkIoctl(backend.ioctl(fd, uiSetPhysIoctl(), physBytes), "UI_SET_PHYS(${identity.phys})")
-
-      val setup =
-          UInput.uinput_setup().apply {
-            id.bustype = identity.busType
-            id.vendor = identity.vendorId
-            id.product = identity.productId
-            id.version = identity.version
-            val nameBytes = identity.name.toByteArray(Charsets.UTF_8)
-            val copyLength = minOf(nameBytes.size, name.size - 1)
-            System.arraycopy(nameBytes, 0, name, 0, copyLength)
+        try {
+          checkIoctl(
+              backend.ioctl(fd, UInput.UI_SET_EVBIT, EventCode.Type.EV_KEY.code().toInt()),
+              "UI_SET_EVBIT(EV_KEY)",
+          )
+          for (capability in capabilities) {
+            checkIoctl(
+                backend.ioctl(fd, UInput.UI_SET_KEYBIT, capability.code().toInt()),
+                "UI_SET_KEYBIT($capability)",
+            )
           }
-      checkIoctl(backend.ioctl(fd, UInput.UI_DEV_SETUP, setup), "UI_DEV_SETUP")
-      checkIoctl(backend.ioctl(fd, UInput.UI_DEV_CREATE), "UI_DEV_CREATE")
-      created = true
-    } catch (exception: Throwable) {
-      backend.close(fd)
-      fd = -1
-      throw exception
-    }
-  }
 
-  @Throws(IOException::class)
-  override fun pressKey(code: EventCode) {
-    ensureOpen()
-    emitKey(code, pressed = true)
-    heldKeys.add(code)
-  }
+          val physBytes = (identity.phys + "\u0000").toByteArray(Charsets.UTF_8)
+          checkIoctl(backend.ioctl(fd, uiSetPhysIoctl(), physBytes), "UI_SET_PHYS(${identity.phys})")
 
-  @Throws(IOException::class)
-  override fun releaseKey(code: EventCode) {
-    ensureOpen()
-    emitKey(code, pressed = false)
-    heldKeys.remove(code)
-  }
-
-  @Throws(IOException::class)
-  override fun close() {
-    val currentFd = fd
-    if (currentFd < 0) {
-      return
-    }
-    fd = -1
-
-    var destroyError: IOException? = null
-    try {
-      if (created) {
-        releaseAnyHeldKeysBestEffort(currentFd)
-        if (backend.ioctl(currentFd, UInput.UI_DEV_DESTROY) != 0) {
-          destroyError =
-              IOException(
-                  "UI_DEV_DESTROY failed for ${identity.name} (errno=${backend.lastError()})"
-              )
+          val setup =
+              UInput.uinput_setup().apply {
+                id.bustype = identity.busType
+                id.vendor = identity.vendorId
+                id.product = identity.productId
+                id.version = identity.version
+                val nameBytes = identity.name.toByteArray(Charsets.UTF_8)
+                val copyLength = minOf(nameBytes.size, name.size - 1)
+                System.arraycopy(nameBytes, 0, name, 0, copyLength)
+              }
+          checkIoctl(backend.ioctl(fd, UInput.UI_DEV_SETUP, setup), "UI_DEV_SETUP")
+          checkIoctl(backend.ioctl(fd, UInput.UI_DEV_CREATE), "UI_DEV_CREATE")
+          created = true
+        } catch (exception: Throwable) {
+          backend.close(fd)
+          fd = -1
+          throw exception
         }
       }
-    } finally {
-      created = false
-      heldKeys.clear()
-      val closeRc = backend.close(currentFd)
-      if (closeRc != 0 && destroyError == null) {
-        destroyError =
-            IOException("close($uinputPath) failed for ${identity.name} (errno=${backend.lastError()})")
+
+  @Throws(IOException::class)
+  override fun emitKeyChange(code: EventCode, pressed: Boolean) {
+    synchronized(lock) {
+      ensureOpen()
+      val value = if (pressed) 1 else 0
+      if (!backend.writeEvent(fd, code.typeCode().toShort(), code.code().toShort(), value)) {
+        throw IOException(
+            "Failed to emit $code=$value to ${identity.name} (errno=${backend.lastError()})"
+        )
+      }
+      if (pressed) {
+        heldKeys.add(code)
+      } else {
+        heldKeys.remove(code)
       }
     }
-
-    if (destroyError != null) {
-      throw destroyError
-    }
   }
+
+  @Throws(IOException::class)
+  override fun sync() =
+      synchronized(lock) {
+        ensureOpen()
+        if (!backend.writeEvent(
+            fd,
+            EventCode.SYN_REPORT.typeCode().toShort(),
+            EventCode.SYN_REPORT.code().toShort(),
+            0,
+        )) {
+          throw IOException(
+              "Failed to emit SYN_REPORT to ${identity.name} (errno=${backend.lastError()})"
+          )
+        }
+      }
+
+  @Throws(IOException::class)
+  override fun close() =
+      synchronized(lock) {
+        val currentFd = fd
+        if (currentFd < 0) {
+          return
+        }
+        fd = -1
+
+        var destroyError: IOException? = null
+        try {
+          if (created) {
+            releaseAnyHeldKeysBestEffort(currentFd)
+            if (backend.ioctl(currentFd, UInput.UI_DEV_DESTROY) != 0) {
+              destroyError =
+                  IOException(
+                      "UI_DEV_DESTROY failed for ${identity.name} (errno=${backend.lastError()})"
+                  )
+            }
+          }
+        } finally {
+          created = false
+          heldKeys.clear()
+          val closeRc = backend.close(currentFd)
+          if (closeRc != 0 && destroyError == null) {
+            destroyError =
+                IOException(
+                    "close($uinputPath) failed for ${identity.name} (errno=${backend.lastError()})"
+                )
+          }
+        }
+
+        if (destroyError != null) {
+          throw destroyError
+        }
+      }
 
   private fun releaseAnyHeldKeysBestEffort(targetFd: Int) {
     if (heldKeys.isEmpty()) {
@@ -259,26 +320,6 @@ internal constructor(
         EventCode.SYN_REPORT.code().toShort(),
         0,
     )
-  }
-
-  @Throws(IOException::class)
-  private fun emitKey(code: EventCode, pressed: Boolean) {
-    val value = if (pressed) 1 else 0
-    if (!backend.writeEvent(fd, code.typeCode().toShort(), code.code().toShort(), value)) {
-      throw IOException(
-          "Failed to emit $code=$value to ${identity.name} (errno=${backend.lastError()})"
-      )
-    }
-    if (!backend.writeEvent(
-        fd,
-        EventCode.SYN_REPORT.typeCode().toShort(),
-        EventCode.SYN_REPORT.code().toShort(),
-        0,
-    )) {
-      throw IOException(
-          "Failed to emit SYN_REPORT to ${identity.name} (errno=${backend.lastError()})"
-      )
-    }
   }
 
   private fun ensureOpen() {
