@@ -34,5 +34,5 @@ object VirtualDdrPadMappings {
   /**
    * Converts a [DdrPadButton] to its corresponding [EventCode].
    */
-  fun DdrPadButton.toEventCode() = realToVirtual[this]
+  fun DdrPadButton.toEventCode(): EventCode = realToVirtual.getValue(this)
 }
