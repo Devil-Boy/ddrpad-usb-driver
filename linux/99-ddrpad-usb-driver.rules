@@ -1,0 +1,9 @@
+# udev rules for DDRPad.com USB Linux Driver
+#
+# 1. Allow non-root logged-in users (via uaccess ACLs) and members of the 'input' group to create
+#    virtual gamepads through /dev/uinput.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"
+
+# 2. Grant non-root USB access to DDRPad devices (which report Sony PS3 VID:PID 054c:0268) and
+#    automatically start the user-level systemd service when a pad is plugged in.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="054c", ATTR{idProduct}=="0268", MODE="0660", GROUP="input", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="ddrpad-usb-driver.service"

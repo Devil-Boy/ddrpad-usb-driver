@@ -22,19 +22,68 @@ You end up seeing something like this when you use `sudo dmesg -w`:
 
 This is a user-space driver which:
 
-* uses libusb (via [JavaDoesUSB](https://github.com/manuelbl/JavaDoesUSB)) to:
-    * detect the DDR pad (which looks like a PlayStation 3 controller on the system)
-    * temporarily override the PlayStation 3 driver
-    * read physical inputs from the DDR pad
-* Linux's uinput (via [linuxio4j](https://github.com/bithatch/linuxio4j)) to:
-    * initialize a Virtual Gamepad on the system
-    * send button presses/releases through the virtual gamepad
+* uses Linux `usbfs` and `libudev` (via [JavaDoesUSB](https://github.com/manuelbl/JavaDoesUSB) and JDK 23's Foreign Function & Memory API) to:
+    * detect DDR pads spoofing the PlayStation 3 `054c:0268` VID:PID (while leaving genuine Sony DualShock 3 controllers untouched if `hid-sony` already initialized a kernel `input` node)
+    * temporarily detach the failing `hid-sony` claim on the pad's USB interface
+    * read physical inputs at the USB interrupt endpoint's native **1000 Hz (`bInterval = 1` / 1 ms)** rate across both 8-byte generic HID (**Scheme A**) and PS3 Sixaxis HID (**Scheme B**) report formats
+* uses Linux's `/dev/uinput` (via [linuxio4j](https://github.com/bithatch/linuxio4j) JNA bindings) to:
+    * initialize distinct virtual gamepads (`Virtual DDRPad #1`, `Virtual DDRPad #2`, ...) with unique product/version IDs and `UI_SET_PHYS` paths so multiple pads work simultaneously in Steam and Project OutFox
+    * map directional arrows to face buttons (`BTN_NORTH`/`BTN_SOUTH`/`BTN_WEST`/`BTN_EAST`) to avoid the D-pad opposite-axis issue, flushing simultaneous jumps in a single atomic `SYN_REPORT` frame
 
-## Next steps
+## Installation (Steam Deck & Desktop Linux)
 
-* create a udev rules to automatically enable this driver when the DDR pad is plugged into the system
-* properly support multiple DDR pads
-* set the polling interval based on the speed of the connection (bInterval in the endpoint descriptor is 1, but I'm not sure if that's milliseconds)
+The installer sets up rootless `udev` rules (`/etc/udev/rules.d/99-ddrpad-usb-driver.rules`), a user-level `systemd` service (`~/.config/systemd/user/ddrpad-usb-driver.service`), and a self-contained runtime in `~/.local/share/ddrpad-usb-driver`—no system-wide JDK installation or `steamos-readonly disable` required, and all paths survive SteamOS updates.
+
+### From a Release Tarball (No JDK Required)
+
+1. Download and extract the latest `ddrpad-usb-driver-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/Devil-Boy/ddrpad-usb-driver/releases).
+2. Run the installer as your regular user (e.g. `deck`):
+   ```bash
+   ./scripts/install.sh
+   ```
+
+### From Source
+
+```bash
+git clone https://github.com/Devil-Boy/ddrpad-usb-driver.git
+cd ddrpad-usb-driver
+./scripts/install.sh
+```
+
+> `./gradlew` automatically provisions JDK 23 via Foojay toolchains and bundles a minimal `jlink` runtime into `~/.local/share/ddrpad-usb-driver/runtime`.
+
+### Checking Logs & Uninstalling
+
+```bash
+# Follow live driver logs
+journalctl --user -u ddrpad-usb-driver.service -f
+
+# Uninstall service, binaries, and udev rules
+./scripts/uninstall.sh
+```
+
+## CLI Options & Diagnostics
+
+You can run `ddrpad-usb-driver` directly or pass extra flags via `DDRPAD_EXTRA_ARGS` in `~/.config/ddrpad-usb-driver/config.env`:
+
+```text
+  -d, --debug           Enable verbose DEBUG logging
+      --dump-raw        Log raw hex/binary USB input reports whenever bytes change
+      --claim-all-ps3   Claim all 054c:0268 devices even if hid-sony already created
+                        a working kernel input node (genuine DualShock 3 / Sixaxis)
+  -v, --version         Print driver version and exit
+  -h, --help            Show help message and exit
+```
+
+## Development
+
+```bash
+# Run the JUnit 5 test suite
+./gradlew check
+
+# Build the self-contained Linux x86_64 tarball (build/distributions/)
+./gradlew standaloneDistTar
+```
 
 ## Alternative
 

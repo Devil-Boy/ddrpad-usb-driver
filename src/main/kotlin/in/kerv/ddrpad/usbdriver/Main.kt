@@ -9,12 +9,15 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -40,24 +43,57 @@ private const val ENODEV_ERROR_CODE = 19
  * arrives.
  */
 internal const val USB_INTERRUPT_READ_TIMEOUT_MS = 100
+private const val HOTPLUG_KERNEL_PROBE_SETTLE_MS = 120L
 private const val SHUTDOWN_JOIN_TIMEOUT_MS = 2_000L
 
-private data class PendingDdrPad(val device: UsbDevice, val slotNumber: Int)
+private data class PendingDdrPad(
+    val device: UsbDevice,
+    val slotNumber: Int,
+    val fromHotplug: Boolean,
+)
 
 private val unhandledDdrPads = Channel<PendingDdrPad>(Channel.UNLIMITED)
 private val slotRegistry = DdrPadSlotRegistry<UsbDevice>()
 private val activeInboundEndpoints = ConcurrentHashMap<UsbDevice, Int>()
 private val shuttingDown = AtomicBoolean(false)
 
-private val logger = KotlinLogging.logger {}
+// Lazy so --debug can configure slf4j-simple system properties before SLF4J binds its logger.
+private val logger by lazy { KotlinLogging.logger {} }
 
 /** Main entry point for the DDRPad USB driver. */
 @OptIn(ExperimentalUnsignedTypes::class)
-fun main() = runBlocking {
+fun main(args: Array<String>) {
+  val cliConfig =
+      try {
+        DriverCliConfig.parse(args)
+      } catch (exception: IllegalArgumentException) {
+        System.err.println(exception.message)
+        exitProcess(2)
+      }
+
+  if (cliConfig.showHelp) {
+    println(DriverCliConfig.USAGE_TEXT)
+    return
+  }
+
+  if (cliConfig.showVersion) {
+    println("ddrpad-usb-driver ${DriverCliConfig.DRIVER_VERSION}")
+    return
+  }
+
+  if (cliConfig.debugLogging) {
+    System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "debug")
+  }
+
+  runDriverDaemon(cliConfig)
+}
+
+@OptIn(ExperimentalUnsignedTypes::class)
+private fun runDriverDaemon(cliConfig: DriverCliConfig) = runBlocking {
   val driverJob = launch {
     supervisorScope {
       for (pendingDdrPad in unhandledDdrPads) {
-        val (unhandledDdrPad, slotNumber) = pendingDdrPad
+        val (unhandledDdrPad, slotNumber, fromHotplug) = pendingDdrPad
         logger.info {
           "Assigned slot #$slotNumber to USB device ${unhandledDdrPad.debugIdentifierString()}"
         }
@@ -66,7 +102,12 @@ fun main() = runBlocking {
             logger.debug {
               "Dispatched coroutine for slot #$slotNumber (${unhandledDdrPad.debugIdentifierString()})"
             }
-            continuouslyMapDdrPadInputsToVirtualGamepad(unhandledDdrPad, slotNumber)
+            continuouslyMapDdrPadInputsToVirtualGamepad(
+                ddrPadHandle = unhandledDdrPad,
+                slotNumber = slotNumber,
+                fromHotplug = fromHotplug,
+                cliConfig = cliConfig,
+            )
           } catch (cancellation: CancellationException) {
             throw cancellation
           } catch (exception: Exception) {
@@ -102,7 +143,9 @@ fun main() = runBlocking {
   listenForAndCollectNewlyConnectedDdrPads()
   collectAnyAlreadyConnectedDdrPads()
 
-  logger.info { "DDRPad USB driver started; waiting for DDRPad devices..." }
+  logger.info {
+    "DDRPad USB driver ${DriverCliConfig.DRIVER_VERSION} started (dumpRaw=${cliConfig.dumpRawReports}, claimAllPs3=${cliConfig.claimAllPs3Devices}); waiting for DDRPad devices..."
+  }
 
   try {
     driverJob.join()
@@ -157,7 +200,7 @@ internal fun initiateGracefulShutdown(
 
 private fun collectAnyAlreadyConnectedDdrPads() {
   for (ddrPad in Usb.findDevices(DdrPadUsbIds::matches)) {
-    enqueueDdrPadIfUnhandled(ddrPad)
+    enqueueDdrPadIfUnhandled(ddrPad, fromHotplug = false)
   }
 }
 
@@ -165,12 +208,12 @@ private fun collectAnyAlreadyConnectedDdrPads() {
 private fun listenForAndCollectNewlyConnectedDdrPads() {
   Usb.setOnDeviceConnected { device ->
     if (!shuttingDown.get() && DdrPadUsbIds.matches(device)) {
-      enqueueDdrPadIfUnhandled(device)
+      enqueueDdrPadIfUnhandled(device, fromHotplug = true)
     }
   }
 }
 
-private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
+private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice, fromHotplug: Boolean) {
   if (shuttingDown.get()) {
     return
   }
@@ -184,7 +227,7 @@ private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
             return
           }
 
-  val result = unhandledDdrPads.trySend(PendingDdrPad(ddrPad, slotNumber))
+  val result = unhandledDdrPads.trySend(PendingDdrPad(ddrPad, slotNumber, fromHotplug))
   if (result.isFailure) {
     slotRegistry.releaseSlot(ddrPad)
     if (!shuttingDown.get()) {
@@ -209,7 +252,24 @@ private fun enqueueDdrPadIfUnhandled(ddrPad: UsbDevice) {
 private suspend fun continuouslyMapDdrPadInputsToVirtualGamepad(
     ddrPadHandle: UsbDevice,
     slotNumber: Int,
+    fromHotplug: Boolean,
+    cliConfig: DriverCliConfig,
 ) {
+  if (!cliConfig.claimAllPs3Devices) {
+    val deviceKey = ddrPadHandle.sourceDeviceKey()
+    if (fromHotplug && !DdrPadUsbIds.hasActiveKernelInputDevice(deviceKey)) {
+      // Give the kernel's hid-sony driver ~120ms on hotplug to either finish initializing a genuine
+      // DualShock 3 input node or fail Feature Report 0xf2 on a DDRPad.
+      delay(HOTPLUG_KERNEL_PROBE_SETTLE_MS.milliseconds)
+    }
+    if (DdrPadUsbIds.hasActiveKernelInputDevice(deviceKey)) {
+      logger.info {
+        "Skipping ${ddrPadHandle.debugIdentifierString()}: kernel hid-sony already registered an active input device (likely a genuine PS3 controller; pass --claim-all-ps3 to override)"
+      }
+      return
+    }
+  }
+
   customDriverContext(ddrPadHandle) {
     deviceCommunicationContext(ddrPadHandle) {
       logger.debug { "Interfaces: ${ddrPadHandle.interfaces}" }
@@ -269,6 +329,12 @@ private suspend fun continuouslyMapDdrPadInputsToVirtualGamepad(
                     isInitialRead = true,
                 ) ?: return@virtualControllerContext
 
+            if (cliConfig.dumpRawReports) {
+              logger.info {
+                "[${virtualDdrPad.identity.name} raw] (${previousControlBytes.bytes.size} bytes) hex=[${previousControlBytes.toHexString()}] $previousControlBytes"
+              }
+            }
+
             var activeScheme: ControlScheme =
                 previousControlBytes.resolveControlScheme()
                     ?: run {
@@ -308,10 +374,13 @@ private suspend fun continuouslyMapDdrPadInputsToVirtualGamepad(
                       isInitialRead = false,
                   ) ?: break
 
-              // Used to discover the dance pad raw input values
-              // logger.debug { currentControlBytes }
-
               if (currentControlBytes.changedFrom(previousControlBytes)) {
+                if (cliConfig.dumpRawReports) {
+                  logger.info {
+                    "[${virtualDdrPad.identity.name} raw] (${currentControlBytes.bytes.size} bytes) hex=[${currentControlBytes.toHexString()}] $currentControlBytes"
+                  }
+                }
+
                 val packetScheme = currentControlBytes.resolveControlScheme()
                 if (packetScheme == null) {
                   logger.warn {

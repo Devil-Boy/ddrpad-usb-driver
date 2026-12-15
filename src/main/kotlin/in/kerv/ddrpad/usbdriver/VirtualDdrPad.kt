@@ -12,7 +12,7 @@ import uk.co.bithatch.linuxio.Input
 import uk.co.bithatch.linuxio.Ioctl
 import uk.co.bithatch.linuxio.UInput
 
-private val logger = KotlinLogging.logger {}
+private val logger by lazy { KotlinLogging.logger {} }
 
 /**
  * Distinct `uinput` metadata assigned to a virtual DDRPad instance so Linux `evdev`, SDL, and Steam

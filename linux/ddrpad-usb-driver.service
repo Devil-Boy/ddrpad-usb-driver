@@ -1,0 +1,15 @@
+[Unit]
+Description=DDRPad.com USB Dance Pad User-Space Driver
+Documentation=https://github.com/Devil-Boy/ddrpad-usb-driver
+After=default.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/ddrpad-usb-driver/config.env
+ExecStart=%h/.local/share/ddrpad-usb-driver/bin/ddrpad-usb-driver $DDRPAD_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
